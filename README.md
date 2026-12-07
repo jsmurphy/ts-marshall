@@ -110,6 +110,7 @@ Factory that returns a bound `Marshall` class. Pass either `tasks` or `coll`.
 | `timeout(minutes)`     | Timeout after which a held lock is considered stale and reclaimable.        |
 | `start()`              | Attempt to acquire the lock. Resolves to `{ started, status, ... }`.        |
 | `renew()`              | Extend an acquired lock's heartbeat; returns `false` if this run no longer owns it. |
+| `lockLostSignal`        | AbortSignal aborted with `MARSHALL_LOCK_LOST` when `renew()` confirms ownership was lost. |
 | `finish(metadata?)`    | Mark the task `Completed`, optionally persisting extra metadata.            |
 | `error(error)`         | Mark the task `Error` and record the error details.                         |
 | `abort()`              | Release the lock for a graceful shutdown (marks the task `Aborted`).        |

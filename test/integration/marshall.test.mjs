@@ -64,6 +64,25 @@ test('a live heartbeat prevents reclaiming a task with an old start timestamp', 
   await peer.finish();
 });
 
+test('a failed renewal aborts the owner lockLostSignal after a peer reclaims the lock', async () => {
+  const owner = new Marshall('lost-heartbeat');
+  owner.timeout(1);
+  assert.equal((await owner.start()).started, true);
+  const expiredAt = new Date(Date.now() - 10 * 60_000);
+  await tasks.updateOne({ _id: 'lost-heartbeat' }, { $set: { heartbeatAt: expiredAt } });
+
+  const successor = new Marshall('lost-heartbeat');
+  successor.timeout(1);
+  assert.equal((await successor.start()).started, true);
+  assert.equal(owner.lockLostSignal.aborted, false);
+
+  assert.equal(await owner.renew(), false);
+  assert.equal(owner.lockLostSignal.aborted, true);
+  assert.equal(owner.lockLostSignal.reason.code, 'MARSHALL_LOCK_LOST');
+
+  await successor.finish();
+});
+
 test('legacy started tasks without heartbeatAt still time out from start', async () => {
   const id = 'legacy-heartbeat';
   await tasks.insertOne({

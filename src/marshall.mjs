@@ -67,6 +67,8 @@ export function createMarshall({ tasks: tasksDep, coll, logger, hardTimeout = 20
       this._timeout = hardTimeout;
       this._errored = false;
       this._aborted = false;
+      this._lockLostController = new AbortController();
+      this.lockLostSignal = this._lockLostController.signal;
       // Identifies this acquisition so a run whose lock was reclaimed cannot complete, fail or abort its
       // successor's run.
       this._runId = randomUUID();
@@ -214,7 +216,13 @@ export function createMarshall({ tasks: tasksDep, coll, logger, hardTimeout = 20
         { _id: this.id, status: Marshall.Status.Started, runId: this._runId },
         { $set: { heartbeatAt: new Date() } },
       );
-      return result.matchedCount === 1;
+      const owned = result.matchedCount === 1;
+      if (!owned && !this.lockLostSignal.aborted) {
+        this._lockLostController.abort(
+          Object.assign(new Error(`Task lock no longer held: ${this.id}`), { code: 'MARSHALL_LOCK_LOST' }),
+        );
+      }
+      return owned;
     }
 
     async finish(metadata) {
