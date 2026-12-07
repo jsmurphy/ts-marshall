@@ -17,7 +17,12 @@
     "mongodb": ">=6"
   },
   "scripts": {
-    "check": "node --check src/marshall.mjs"
+    "check": "node --check src/marshall.mjs",
+    "test:integration": "node --test test/integration/*.test.mjs"
+  },
+  "devDependencies": {
+    "mongodb": "^7.10.0",
+    "mongodb-memory-server": "^11.4.0"
   },
   "license": "UNLICENSED",
   "private": true
