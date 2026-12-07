@@ -120,8 +120,9 @@ export function createMarshall({ tasks: tasksDep, coll, logger, hardTimeout = 20
 
     static async isTimedOut(name) {
       const result = await tasks().findOne({ _id: name, status: Marshall.Status.Started });
-      if (!result?.timeout) return false;
-      return new Date() > new Date(result.start.getTime() + result.timeout * 60 * 1000);
+      const lastHeartbeat = result?.heartbeatAt ?? result?.start;
+      if (!result?.timeout || !lastHeartbeat) return false;
+      return new Date() > new Date(lastHeartbeat).getTime() + result.timeout * 60 * 1000;
     }
 
     static async Terminate(id) {
@@ -137,7 +138,7 @@ export function createMarshall({ tasks: tasksDep, coll, logger, hardTimeout = 20
               error: { name: Marshall.Status.Terminated },
               end: new Date(),
             },
-            $unset: { result: '' },
+            $unset: { result: '', heartbeatAt: '' },
           },
         );
 
@@ -207,6 +208,15 @@ export function createMarshall({ tasks: tasksDep, coll, logger, hardTimeout = 20
       return { started: true };
     }
 
+    async renew() {
+      if (!this.started || this._errored || this._aborted) return false;
+      const result = await tasks().updateOne(
+        { _id: this.id, status: Marshall.Status.Started, runId: this._runId },
+        { $set: { heartbeatAt: new Date() } },
+      );
+      return result.matchedCount === 1;
+    }
+
     async finish(metadata) {
       activeMarshalls.delete(this);
       // If we have already errored or aborted don't check if running
@@ -218,7 +228,7 @@ export function createMarshall({ tasks: tasksDep, coll, logger, hardTimeout = 20
       try {
         const update = {
           $set: { status: Marshall.Status.Completed, host: os.hostname(), end: new Date() },
-          $unset: { error: '' },
+          $unset: { error: '', heartbeatAt: '' },
         };
 
         // Persist any extra metadata supplied
@@ -269,7 +279,7 @@ export function createMarshall({ tasks: tasksDep, coll, logger, hardTimeout = 20
               },
               end: new Date(),
             },
-            $unset: { result: '' },
+            $unset: { result: '', heartbeatAt: '' },
           },
         );
       } catch (err) {
@@ -301,7 +311,7 @@ export function createMarshall({ tasks: tasksDep, coll, logger, hardTimeout = 20
           },
           {
             $set: { status: Marshall.Status.Aborted, host: os.hostname(), end: new Date(), start: new Date(0) },
-            $unset: { error: '', result: '' },
+            $unset: { error: '', result: '', heartbeatAt: '' },
           },
         );
       } catch (err) {
@@ -335,6 +345,7 @@ export function createMarshall({ tasks: tasksDep, coll, logger, hardTimeout = 20
           $set: {
             status: Marshall.Status.Started,
             start: new Date(_start),
+            heartbeatAt: new Date(_start),
             host: os.hostname(),
             timeout: this._timeout,
             runId: this._runId,
@@ -363,12 +374,16 @@ export function createMarshall({ tasks: tasksDep, coll, logger, hardTimeout = 20
         {
           _id: this.id,
           status: Marshall.Status.Started,
-          start: { $lt: timeout },
+          $or: [
+            { heartbeatAt: { $lt: timeout } },
+            { heartbeatAt: { $exists: false }, start: { $lt: timeout } },
+          ],
         },
         {
           $set: {
             status: Marshall.Status.Started,
             start: new Date(_start),
+            heartbeatAt: new Date(_start),
             host: os.hostname(),
             timeout: this._timeout,
             runId: this._runId,
@@ -390,6 +405,7 @@ export function createMarshall({ tasks: tasksDep, coll, logger, hardTimeout = 20
           ...timed_out,
           status: Marshall.Status.Started,
           start: new Date(_start),
+          heartbeatAt: new Date(_start),
           host: os.hostname(),
           timeout: this._timeout,
           runId: this._runId,
@@ -406,6 +422,7 @@ export function createMarshall({ tasks: tasksDep, coll, logger, hardTimeout = 20
           $set: {
             status: Marshall.Status.Started,
             start: new Date(_start),
+            heartbeatAt: new Date(_start),
             host: os.hostname(),
             timeout: this._timeout,
             runId: this._runId,

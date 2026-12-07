@@ -109,10 +109,15 @@ Factory that returns a bound `Marshall` class. Pass either `tasks` or `coll`.
 | `mins(minutes)`        | Minimum interval before the task may start again (integer >= 1).            |
 | `timeout(minutes)`     | Timeout after which a held lock is considered stale and reclaimable.        |
 | `start()`              | Attempt to acquire the lock. Resolves to `{ started, status, ... }`.        |
+| `renew()`              | Extend an acquired lock's heartbeat; returns `false` if this run no longer owns it. |
 | `finish(metadata?)`    | Mark the task `Completed`, optionally persisting extra metadata.            |
 | `error(error)`         | Mark the task `Error` and record the error details.                         |
 | `abort()`              | Release the lock for a graceful shutdown (marks the task `Aborted`).        |
 | `terminate()`          | Mark the task as terminated (does not perform termination).                 |
+
+Long-running tasks should call `renew()` periodically. Marshall retains the original `start` time
+for diagnostics and uses `heartbeatAt` to decide when a live run has timed out. Existing task records
+without `heartbeatAt` continue to expire from `start`.
 
 Setting `marshall.force = true` bypasses throttling for the next `start()`.
 

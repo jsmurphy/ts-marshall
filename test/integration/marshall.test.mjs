@@ -22,7 +22,8 @@ test('a run whose lock timed out cannot complete, fail or abort the run that rec
   const stale = new Marshall('reclaimed');
   stale.timeout(1);
   assert.equal((await stale.start()).started, true);
-  await tasks.updateOne({ _id: 'reclaimed' }, { $set: { start: new Date(Date.now() - 10 * 60_000) } });
+  const expiredAt = new Date(Date.now() - 10 * 60_000);
+  await tasks.updateOne({ _id: 'reclaimed' }, { $set: { start: expiredAt, heartbeatAt: expiredAt } });
 
   const successor = new Marshall('reclaimed');
   successor.timeout(1);
@@ -36,4 +37,46 @@ test('a run whose lock timed out cannot complete, fail or abort the run that rec
 
   await successor.finish();
   assert.equal((await tasks.findOne({ _id: 'reclaimed' })).status, Marshall.Status.Completed);
+});
+
+test('a live heartbeat prevents reclaiming a task with an old start timestamp', async () => {
+  const owner = new Marshall('heartbeat');
+  owner.timeout(1);
+  assert.equal((await owner.start()).started, true);
+  await tasks.updateOne({ _id: 'heartbeat' }, { $set: { start: new Date(Date.now() - 10 * 60_000) } });
+  assert.equal(await Marshall.isTimedOut('heartbeat'), false);
+
+  const peer = new Marshall('heartbeat');
+  peer.timeout(1);
+  assert.equal((await peer.start()).status, Marshall.Status.AlreadyRunning);
+  const previousHeartbeat = (await tasks.findOne({ _id: 'heartbeat' })).heartbeatAt;
+  assert.equal(await owner.renew(), true);
+  const renewed = await tasks.findOne({ _id: 'heartbeat' });
+  assert.ok(renewed.heartbeatAt > previousHeartbeat);
+  assert.equal(await Marshall.isTimedOut('heartbeat'), false);
+
+  const expiredAt = new Date(Date.now() - 10 * 60_000);
+  await tasks.updateOne({ _id: 'heartbeat' }, { $set: { heartbeatAt: expiredAt } });
+  assert.equal(await Marshall.isTimedOut('heartbeat'), true);
+  assert.equal((await peer.start()).started, true);
+
+  await owner.finish();
+  await peer.finish();
+});
+
+test('legacy started tasks without heartbeatAt still time out from start', async () => {
+  const id = 'legacy-heartbeat';
+  await tasks.insertOne({
+    _id: id,
+    status: Marshall.Status.Started,
+    start: new Date(Date.now() - 10 * 60_000),
+    timeout: 1,
+    runId: 'legacy-run',
+  });
+  assert.equal(await Marshall.isTimedOut(id), true);
+
+  const replacement = new Marshall(id);
+  replacement.timeout(1);
+  assert.equal((await replacement.start()).started, true);
+  await replacement.finish();
 });
