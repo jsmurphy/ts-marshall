@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 
 /**
@@ -13,22 +14,25 @@ import os from 'node:os';
  * import { logger } from './logger.mjs';
  * import { createMarshall } from '@ts/marshall';
  *
- * export default createMarshall({ coll, logger });
+ * export default createMarshall({ tasks: () => coll.tasks, logger });
  * ```
  *
  * Every existing call site (`import Marshall from './marshall.mjs'; new Marshall(id)`) keeps working
  * unchanged.
  *
  * @param {object} deps
- * @param {object} deps.coll        Map of Mongo collection handles, keyed by name (accessed lazily).
+ * @param {object|(() => object)} [deps.tasks]  The Mongo tasks collection, or a getter returning it
+ *   (called on every access, so the connection may be established later). Takes precedence over `coll`.
+ * @param {object} [deps.coll]      Legacy: map of Mongo collection handles, keyed by name (accessed lazily).
+ *   Required if `tasks` is not given.
  * @param {object} [deps.logger]    Pino-style logger ({obj}, msg). Defaults to a no-op logger.
  * @param {number} [deps.hardTimeout=20]  Default task timeout in minutes (long enough for an initial sync).
  * @param {string} [deps.tasksName='tasks']  Name of the tasks collection within `coll`.
  * @returns {typeof Marshall}
  */
-export function createMarshall({ coll, logger, hardTimeout = 20, tasksName = 'tasks' } = {}) {
-  if (!coll) {
-    throw new Error('createMarshall requires a `coll` collections map');
+export function createMarshall({ tasks: tasksDep, coll, logger, hardTimeout = 20, tasksName = 'tasks' } = {}) {
+  if (!tasksDep && !coll) {
+    throw new Error('createMarshall requires a `tasks` collection (or getter) or a `coll` collections map');
   }
 
   const NOOP = () => {};
@@ -36,7 +40,9 @@ export function createMarshall({ coll, logger, hardTimeout = 20, tasksName = 'ta
 
   // Resolve the tasks collection lazily so injection works even when the connection is established
   // after this module is evaluated.
-  const tasks = () => coll[tasksName];
+  const tasks = tasksDep
+    ? () => (typeof tasksDep === 'function' ? tasksDep() : tasksDep)
+    : () => coll[tasksName];
 
   // Live, started Marshall instances in this process. A graceful shutdown can release any locks
   // still held (e.g. by a task that exited before reaching a cooperative checkpoint) so the next
@@ -61,6 +67,9 @@ export function createMarshall({ coll, logger, hardTimeout = 20, tasksName = 'ta
       this._timeout = hardTimeout;
       this._errored = false;
       this._aborted = false;
+      // Identifies this acquisition so a run whose lock was reclaimed cannot complete, fail or abort its
+      // successor's run.
+      this._runId = randomUUID();
     }
 
     /**
@@ -147,6 +156,12 @@ export function createMarshall({ coll, logger, hardTimeout = 20, tasksName = 'ta
     }
 
     async start() {
+      // Each instance owns a single runId, so it must only ever acquire one lock.
+      if (this.started || this._errored || this._aborted) {
+        log.warn({ id: this.id }, 'Marshall instance already used; create a new instance per run');
+        return { started: false, status: Marshall.Status.Error, error: 'Marshall instance already used' };
+      }
+
       this.force |= await this.#isForceNext();
 
       try {
@@ -169,7 +184,7 @@ export function createMarshall({ coll, logger, hardTimeout = 20, tasksName = 'ta
           return { started: false, status: Marshall.Status.TooSoon };
         }
 
-        if (result.status !== Marshall.Status.Started || result.host !== os.hostname()) {
+        if (result.status !== Marshall.Status.Started || result.runId !== this._runId) {
           log.info({ result }, 'Concurrent synchronisation detected, not starting');
           return { started: false, status: Marshall.Status.AlreadyRunning, host: result.host };
         }
@@ -216,7 +231,16 @@ export function createMarshall({ coll, logger, hardTimeout = 20, tasksName = 'ta
             }
           });
 
-        await tasks().findOneAndUpdate({ _id: this.id, status: Marshall.Status.Started }, update);
+        const owned = await tasks().findOneAndUpdate(
+          { _id: this.id, status: Marshall.Status.Started, runId: this._runId },
+          update,
+        );
+        if (!owned) {
+          log.warn(
+            { id: this.id },
+            'Task lock no longer held by this run (reclaimed or terminated); not marking it completed',
+          );
+        }
       } catch (err) {
         if (err.codeName !== 'DuplicateKey') {
           log.warn({ err }, 'Error updating task');
@@ -233,6 +257,7 @@ export function createMarshall({ coll, logger, hardTimeout = 20, tasksName = 'ta
           {
             _id: this.id,
             status: Marshall.Status.Started,
+            runId: this._runId,
           },
           {
             $set: {
@@ -272,6 +297,7 @@ export function createMarshall({ coll, logger, hardTimeout = 20, tasksName = 'ta
           {
             _id: this.id,
             status: Marshall.Status.Started,
+            runId: this._runId,
           },
           {
             $set: { status: Marshall.Status.Aborted, host: os.hostname(), end: new Date(), start: new Date(0) },
@@ -306,7 +332,13 @@ export function createMarshall({ coll, logger, hardTimeout = 20, tasksName = 'ta
           _id: this.id,
         },
         {
-          $set: { status: Marshall.Status.Started, start: new Date(_start), host: os.hostname(), timeout: this._timeout },
+          $set: {
+            status: Marshall.Status.Started,
+            start: new Date(_start),
+            host: os.hostname(),
+            timeout: this._timeout,
+            runId: this._runId,
+          },
           $unset: { error: '', result: '' },
         },
         {
@@ -334,7 +366,13 @@ export function createMarshall({ coll, logger, hardTimeout = 20, tasksName = 'ta
           start: { $lt: timeout },
         },
         {
-          $set: { status: Marshall.Status.Started, start: new Date(_start), host: os.hostname(), timeout: this._timeout },
+          $set: {
+            status: Marshall.Status.Started,
+            start: new Date(_start),
+            host: os.hostname(),
+            timeout: this._timeout,
+            runId: this._runId,
+          },
           $unset: { error: '', result: '' },
         },
         {
@@ -347,8 +385,15 @@ export function createMarshall({ coll, logger, hardTimeout = 20, tasksName = 'ta
           { id: this.id, timeout: this._timeout, start: timed_out.start, host: timed_out.host },
           'Last task run timed out - restarting task',
         );
-        // We just claimed the lock; return the post-update state the caller checks (host === us).
-        return { ...timed_out, status: Marshall.Status.Started, start: new Date(_start), host: os.hostname(), timeout: this._timeout };
+        // We just claimed the lock; return the post-update state the caller checks (runId === ours).
+        return {
+          ...timed_out,
+          status: Marshall.Status.Started,
+          start: new Date(_start),
+          host: os.hostname(),
+          timeout: this._timeout,
+          runId: this._runId,
+        };
       }
 
       return tasks().findOneAndUpdate(
@@ -358,7 +403,13 @@ export function createMarshall({ coll, logger, hardTimeout = 20, tasksName = 'ta
           start: { $lte: last_allowed_start },
         },
         {
-          $set: { status: Marshall.Status.Started, start: new Date(_start), host: os.hostname(), timeout: this._timeout },
+          $set: {
+            status: Marshall.Status.Started,
+            start: new Date(_start),
+            host: os.hostname(),
+            timeout: this._timeout,
+            runId: this._runId,
+          },
           $unset: { error: '', result: '' },
         },
         {

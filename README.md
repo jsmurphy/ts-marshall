@@ -18,6 +18,7 @@ the same code.
 - **Single-runner locking** — only one process acquires the lock for a given task id.
 - **Run throttling** (`mins`) — refuse to start again until a minimum interval has elapsed.
 - **Timeout recovery** (`timeout`) — automatically reclaim a lock from a crashed/hung run.
+  A reclaimed run can no longer complete, fail or abort the run that took over its lock.
 - **Cooperative abort** — release locks on graceful shutdown so a restart isn't locked
   out for the full task timeout.
 - **Administrative disable** — skip tasks flagged `enabled: false`.
@@ -27,7 +28,8 @@ the same code.
 ## Requirements
 
 - Node.js >= 18
-- A MongoDB collection handle (the `tasks` collection by default).
+- MongoDB Node.js driver >= 6 (peer dependency; `findOneAndUpdate` must return the document or `null`).
+- A MongoDB collection handle for the tasks collection.
 
 ## Installation
 
@@ -49,8 +51,12 @@ import { coll } from './conn.mjs';
 import { logger } from './logger.mjs';
 import { createMarshall } from '@ts/marshall';
 
-export default createMarshall({ coll, logger });
+export default createMarshall({ tasks: () => coll.tasks, logger });
 ```
+
+`tasks` accepts either the collection itself or a getter (called on every access, so the
+connection can be established after the shim is loaded). The legacy form
+`createMarshall({ coll, logger })` still works and reads `coll[tasksName]`.
 
 See [examples/repo-shim.mjs](examples/repo-shim.mjs) for a fuller example.
 
@@ -77,18 +83,23 @@ try {
 }
 ```
 
+Use a new `Marshall` instance for each run. Calling `start()` again on an instance that has
+already acquired a lock returns `{ started: false, status: 'Error' }`. Retrying `start()`
+after it returned `started: false` is fine.
+
 ## API
 
-### `createMarshall({ coll, logger, hardTimeout, tasksName })`
+### `createMarshall({ tasks, coll, logger, hardTimeout, tasksName })`
 
-Factory that returns a bound `Marshall` class.
+Factory that returns a bound `Marshall` class. Pass either `tasks` or `coll`.
 
-| Option        | Type     | Default     | Description                                                      |
-| ------------- | -------- | ----------- | ---------------------------------------------------------------- |
-| `coll`        | object   | _required_  | Map of Mongo collection handles, keyed by name (accessed lazily).|
-| `logger`      | object   | no-op       | Pino-style logger (`{obj}, msg`).                                |
-| `hardTimeout` | number   | `20`        | Default task timeout in minutes.                                 |
-| `tasksName`   | string   | `'tasks'`   | Name of the tasks collection within `coll`.                      |
+| Option        | Type                 | Default    | Description                                                                 |
+| ------------- | -------------------- | ---------- | --------------------------------------------------------------------------- |
+| `tasks`       | Collection \| getter | —          | Tasks collection, or a function returning it. Takes precedence over `coll`. |
+| `coll`        | object               | —          | Legacy: map of Mongo collection handles, keyed by name (accessed lazily).   |
+| `logger`      | object               | no-op      | Pino-style logger (`{obj}, msg`).                                           |
+| `hardTimeout` | number               | `20`       | Default task timeout in minutes.                                            |
+| `tasksName`   | string               | `'tasks'`  | Name of the tasks collection within `coll` (ignored when `tasks` is given). |
 
 ### Instance methods
 
